@@ -17,7 +17,7 @@ from telegram.ext import (
 from twilio.rest import Client
 
 # Credentials & App URL (environment variables ya yahan set karein)
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YAHAN_NAYA_BOT_TOKEN_DALEIN")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8956324188:AAGUN0nz6YLVi_DQP8v1K8elcjehVRGk0ws")
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "YAHAN_ACCOUNT_SID_DALEIN")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "YAHAN_AUTH_TOKEN_DALEIN")
 TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "+1234567890")
