@@ -1,432 +1,316 @@
-import csv
 import io
+import json
 import os
 import re
+import sqlite3
 import threading
 import time
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+import qrcode
 import requests
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
-    ConversationHandler,
+    CommandHandler,
     ContextTypes,
+    ConversationHandler,
+    MessageHandler,
     filters,
 )
-from twilio.rest import Client
 
-# Naya Bot Token + baaki credentials (environment variables ya yahan set karein)
+# ================= CONFIG & ENV =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8956324188:AAHN8LRhhowTFhemtA816-EZNPPE3uf7l3s")
-TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "YAHAN_ACCOUNT_SID_DALEIN")
-TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "YAHAN_AUTH_TOKEN_DALEIN")
-TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "+1234567890")
-
+MAIN_ADMIN_ID = int(os.getenv("MAIN_ADMIN_ID", "0"))  # Optional: apna numeric Telegram ID daalein
 APP_URL = (os.getenv("APP_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 PING_INTERVAL_SECONDS = int(os.getenv("PING_INTERVAL_SECONDS", "600"))
+DB_PATH = os.getenv("DB_PATH", "bot_data.db")
 
-# Phone number regex (+countrycode ke saath, jaise +919876543210)
-PHONE_PATTERN = re.compile(r"^\+[1-9]\d{6,14}$")
-# File ke andar se possible phone tokens nikalne ke liye
-TOKEN_SPLIT_PATTERN = re.compile(r"[\s,;|]+")
+COLOR_BADGES = {
+    "red": "🔴",
+    "green": "🟢",
+    "blue": "🔵",
+    "default": "⚪",
+}
+
+SUBSCRIPTION_PLANS = {
+    "starter": {
+        "name": "⚡️ STARTER PLAN",
+        "price_label": "$100 USDT",
+        "duration_label": "7 Days",
+        "days": 7,
+        "upi_inr": "8500",
+    },
+    "pro": {
+        "name": "❤️‍🔥 PRO PLAN",
+        "price_label": "$200 USDT",
+        "duration_label": "30 Days",
+        "days": 30,
+        "upi_inr": "17000",
+    },
+    "power": {
+        "name": "💎 POWER PLAN",
+        "price_label": "$250 USDT",
+        "duration_label": "60 Days",
+        "days": 60,
+        "upi_inr": "21250",
+    },
+    "ultimate": {
+        "name": "🧹 ULTIMATE PLAN",
+        "price_label": "$300 USDT",
+        "duration_label": "365 Days",
+        "days": 365,
+        "upi_inr": "25500",
+    },
+    "lifetime": {
+        "name": "🏆 LIFETIME PLAN",
+        "price_label": "$500 USDT",
+        "duration_label": "Lifetime",
+        "days": None,
+        "upi_inr": "42500",
+    },
+}
 
 # Conversation states
-ASK_NUMBERS, ASK_MESSAGE, CONFIRM_SEND = range(3)
-
-# Flask web app
-web_app = Flask(__name__)
-
-
-@web_app.route("/")
-def home():
-    return "Telegram SMS Bot Web Service is running.", 200
-
-
-@web_app.route("/health")
-def health():
-    return "OK", 200
+(
+    ADMIN_PASS_INPUT,
+    SET_ADMIN_PASS_INPUT,
+    EDIT_PAGE_TEXT,
+    ADD_BTN_TITLE,
+    ADD_BTN_TARGET_PAGE,
+    ADD_BTN_URL,
+    SET_UPI_INPUT,
+    PAY_WAIT_PROOF,
+) = range(8)
 
 
-def main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("Single SMS", callback_data="mode_single"),
-                InlineKeyboardButton("Bulk SMS (Text / File)", callback_data="mode_bulk"),
-            ],
-            [
-                InlineKeyboardButton("Help / Info", callback_data="info_help"),
-            ],
-        ]
-    )
+# ================= DATABASE =================
+def get_conn():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-def cancel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("Cancel", callback_data="flow_cancel")]]
-    )
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
 
-
-def confirm_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("Send Now", callback_data="flow_confirm"),
-                InlineKeyboardButton("Cancel", callback_data="flow_cancel"),
-            ]
-        ]
-    )
-
-
-def normalize_and_validate_numbers(raw_tokens: list[str]) -> tuple[list[str], list[str]]:
-    """Numbers ko clean/validate karta hai aur duplicate valid numbers hatata hai."""
-    valid_numbers: list[str] = []
-    invalid_numbers: list[str] = []
-    seen = set()
-
-    for token in raw_tokens:
-        cleaned = token.strip().strip("'\"")
-        if not cleaned:
-            continue
-        if PHONE_PATTERN.match(cleaned):
-            if cleaned not in seen:
-                seen.add(cleaned)
-                valid_numbers.append(cleaned)
-        else:
-            invalid_numbers.append(cleaned)
-
-    return valid_numbers, invalid_numbers
-
-
-def extract_numbers_from_file_bytes(file_bytes: bytes, filename: str) -> list[str]:
-    """TXT ya CSV file ke bytes se phone tokens nikalta hai."""
-    text = file_bytes.decode("utf-8-sig", errors="ignore")
-    lower_name = (filename or "").lower()
-    tokens: list[str] = []
-
-    if lower_name.endswith(".csv"):
-        reader = csv.reader(io.StringIO(text))
-        for row in reader:
-            for cell in row:
-                for part in TOKEN_SPLIT_PATTERN.split(cell.strip()):
-                    if part:
-                        tokens.append(part)
-    else:
-        for part in TOKEN_SPLIT_PATTERN.split(text.strip()):
-            if part:
-                tokens.append(part)
-
-    return tokens
-
-
-def send_sms_via_twilio(to_number: str, message_body: str) -> str:
-    if (
-        "YAHAN_" in TWILIO_ACCOUNT_SID
-        or "YAHAN_" in TWILIO_AUTH_TOKEN
-        or "YAHAN_" in TWILIO_FROM_NUMBER
-    ):
-        raise ValueError("Kripya pehle Twilio credentials aur FROM_NUMBER set karein.")
-
-    client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
-    msg = client.messages.create(
-        body=message_body,
-        from_=TWILIO_FROM_NUMBER,
-        to=to_number,
-    )
-    return msg.sid
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    await update.message.reply_text(
-        "Namaste! Main aapka SMS Bot hoon.\n"
-        "Shuru karne ke liye neeche se option chunein:",
-        reply_markup=main_menu_keyboard(),
-    )
-
-
-async def info_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    await query.edit_message_text(
-        "Kaise kaam karta hai:\n"
-        "1. Single SMS ya Bulk SMS button dabayein.\n"
-        "2. Numbers type karein ya .txt / .csv file upload karein (jaise +919876543210).\n"
-        "3. Apna message likhein aur Send Now dabayein.\n\n"
-        "Note: Sirf unhi numbers ko bhejein jinhone permission di ho.",
-        reply_markup=main_menu_keyboard(),
-    )
-
-
-async def start_single_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    context.user_data["sms_mode"] = "single"
-
-    await query.edit_message_text(
-        "Single SMS ke liye 1 mobile number bhejein (country code ke saath):\n"
-        "Example: `+919876543210`",
-        parse_mode="Markdown",
-        reply_markup=cancel_keyboard(),
-    )
-    return ASK_NUMBERS
-
-
-async def start_bulk_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    context.user_data["sms_mode"] = "bulk"
-
-    await query.edit_message_text(
-        "Bulk SMS ke liye:\n"
-        "• Comma se alag karke numbers likhein: `+919876543210, +919876543211`\n"
-        "• Ya `.txt` / `.csv` file bhej dein (har number country code ke saath ho).",
-        parse_mode="Markdown",
-        reply_markup=cancel_keyboard(),
-    )
-    return ASK_NUMBERS
-
-
-async def receive_numbers_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mode = context.user_data.get("sms_mode", "single")
-    raw_text = (update.message.text or "").strip()
-    raw_tokens = [item for item in TOKEN_SPLIT_PATTERN.split(raw_text) if item]
-
-    valid_numbers, invalid_numbers = normalize_and_validate_numbers(raw_tokens)
-
-    if mode == "single" and len(valid_numbers) != 1:
-        await update.message.reply_text(
-            "Single SMS ke liye sirf 1 valid number dein (jaise `+919876543210`).",
-            parse_mode="Markdown",
-            reply_markup=cancel_keyboard(),
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         )
-        return ASK_NUMBERS
-
-    if not valid_numbers:
-        await update.message.reply_text(
-            "Koi valid number nahi mila. Country code ke saath number dein (jaise `+919876543210`).",
-            parse_mode="Markdown",
-            reply_markup=cancel_keyboard(),
-        )
-        return ASK_NUMBERS
-
-    context.user_data["target_numbers"] = valid_numbers
-    context.user_data["invalid_numbers"] = invalid_numbers
-
-    await update.message.reply_text(
-        f"{len(valid_numbers)} valid number(s) mil gaye.\n"
-        "Ab woh message likhein jo aap bhejna chahte hain:",
-        reply_markup=cancel_keyboard(),
+        """
     )
-    return ASK_MESSAGE
 
-
-async def receive_numbers_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mode = context.user_data.get("sms_mode", "bulk")
-    doc = update.message.document
-
-    if not doc:
-        await update.message.reply_text(
-            "Kripya ek `.txt` ya `.csv` file bhejein ya numbers likh kar bhejein.",
-            parse_mode="Markdown",
-            reply_markup=cancel_keyboard(),
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pages (
+            slug TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            buttons_json TEXT NOT NULL DEFAULT '[]'
         )
-        return ASK_NUMBERS
-
-    filename = doc.file_name or ""
-    if not (filename.lower().endswith(".txt") or filename.lower().endswith(".csv")):
-        await update.message.reply_text(
-            "Sirf `.txt` ya `.csv` file supported hai. Kripya sahi file bhejein:",
-            parse_mode="Markdown",
-            reply_markup=cancel_keyboard(),
-        )
-        return ASK_NUMBERS
-
-    tg_file = await doc.get_file()
-    file_bytes = bytes(await tg_file.download_as_bytearray())
-    raw_tokens = extract_numbers_from_file_bytes(file_bytes, filename)
-    valid_numbers, invalid_numbers = normalize_and_validate_numbers(raw_tokens)
-
-    if mode == "single" and len(valid_numbers) != 1:
-        await update.message.reply_text(
-            "Single SMS ke liye file mein theek 1 valid number hona chahiye.",
-            reply_markup=cancel_keyboard(),
-        )
-        return ASK_NUMBERS
-
-    if not valid_numbers:
-        await update.message.reply_text(
-            "File mein koi valid number (+countrycode) nahi mila. Kripya doosri file ya numbers bhejein:",
-            reply_markup=cancel_keyboard(),
-        )
-        return ASK_NUMBERS
-
-    context.user_data["target_numbers"] = valid_numbers
-    context.user_data["invalid_numbers"] = invalid_numbers
-
-    await update.message.reply_text(
-        f"File `{filename}` se {len(valid_numbers)} valid number(s) mil gaye.\n"
-        "Ab woh message likhein jo aap bhejna chahte hain:",
-        parse_mode="Markdown",
-        reply_markup=cancel_keyboard(),
+        """
     )
-    return ASK_MESSAGE
 
-
-async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg_text = (update.message.text or "").strip()
-    if not msg_text:
-        await update.message.reply_text(
-            "Message khaali nahi ho sakta. Kripya text likhein:",
-            reply_markup=cancel_keyboard(),
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            user_id INTEGER PRIMARY KEY,
+            plan_key TEXT NOT NULL,
+            plan_name TEXT NOT NULL,
+            expires_at TEXT
         )
-        return ASK_MESSAGE
+        """
+    )
 
-    context.user_data["message_body"] = msg_text
-    numbers = context.user_data.get("target_numbers", [])
-    invalid = context.user_data.get("invalid_numbers", [])
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS payment_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            username TEXT,
+            plan_key TEXT NOT NULL,
+            utr TEXT NOT NULL,
+            photo_file_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
 
-    sample_nums = ", ".join(numbers[:10])
-    if len(numbers) > 10:
-        sample_nums += f" ... (+{len(numbers) - 10} aur)"
+    # Default admin password
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("admin_pass", "admin123"))
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("upi_id", ""))
 
-    preview_lines = [
-        "Kripya details check karein:",
-        f"• Total Numbers: {len(numbers)}",
-        f"• Sample: {sample_nums}",
-        f"• Message: {msg_text}",
+    # Default Home Page
+    home_buttons = [
+        {"title": "💎 Subscription Plans", "color": "blue", "type": "page", "target": "plans"},
+        {"title": "👨‍💻 Official Admin", "color": "green", "type": "url", "target": "https://t.me/Sneaky_Pro"},
     ]
-    if invalid:
-        preview_lines.append(f"• Skipped invalid tokens: {len(invalid)}")
-
-    await update.message.reply_text(
-        "\n".join(preview_lines),
-        reply_markup=confirm_keyboard(),
+    cur.execute(
+        "INSERT OR IGNORE INTO pages (slug, title, body, buttons_json) VALUES (?, ?, ?, ?)",
+        (
+            "home",
+            "Home Page",
+            "👑 <b>Welcome!</b>\n\nNeeche diye gaye buttons se apna option chunein.",
+            json.dumps(home_buttons),
+        ),
     )
-    return CONFIRM_SEND
+
+    # Default Plans Page
+    plans_text = (
+        "👑 <b>PREMIUM SUBSCRIPTION PLANS</b>\n\n"
+        "⚡️ <b>STARTER PLAN</b>\n$100 USDT | 7 Days\n\n"
+        "❤️‍🔥 <b>PRO PLAN</b>\n$200 USDT | 30 Days\n\n"
+        "💎 <b>POWER PLAN</b>\n$250 USDT | 60 Days\n\n"
+        "🧹 <b>ULTIMATE PLAN</b>\n$300 USDT | 365 Days\n\n"
+        "🏆 <b>LIFETIME PLAN</b>\n$500 USDT | Lifetime\n\n"
+        "👨‍💻 <b>OFFICIAL ADMIN</b>\n@Sneaky_Pro\n\n"
+        "⚡️ Fast Verification | Premium Support"
+    )
+    plans_buttons = [
+        {"title": "⚡️ STARTER PLAN ($100 | 7d)", "color": "default", "type": "plan", "target": "starter"},
+        {"title": "❤️‍🔥 PRO PLAN ($200 | 30d)", "color": "red", "type": "plan", "target": "pro"},
+        {"title": "💎 POWER PLAN ($250 | 60d)", "color": "blue", "type": "plan", "target": "power"},
+        {"title": "🧹 ULTIMATE PLAN ($300 | 365d)", "color": "green", "type": "plan", "target": "ultimate"},
+        {"title": "🏆 LIFETIME PLAN ($500 | Lifetime)", "color": "green", "type": "plan", "target": "lifetime"},
+        {"title": "⬅️ Back to Home", "color": "default", "type": "page", "target": "home"},
+    ]
+    cur.execute(
+        "INSERT OR IGNORE INTO pages (slug, title, body, buttons_json) VALUES (?, ?, ?, ?)",
+        ("plans", "Subscription Plans", plans_text, json.dumps(plans_buttons)),
+    )
+
+    conn.commit()
+    conn.close()
 
 
-async def confirm_send(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
+def get_setting(key: str, default: str = "") -> str:
+    conn = get_conn()
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    conn.close()
+    return row["value"] if row else default
 
-    numbers = context.user_data.get("target_numbers", [])
-    msg_text = context.user_data.get("message_body", "")
 
-    if not numbers or not msg_text:
-        context.user_data.clear()
-        await query.edit_message_text(
-            "Session expire ho gaya. Dobara shuru karein:",
-            reply_markup=main_menu_keyboard(),
+def set_setting(key: str, value: str):
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+    conn.commit()
+    conn.close()
+
+
+def list_pages() -> list[dict]:
+    conn = get_conn()
+    rows = conn.execute("SELECT slug, title, body, buttons_json FROM pages ORDER BY slug").fetchall()
+    conn.close()
+    result = []
+    for r in rows:
+        result.append(
+            {
+                "slug": r["slug"],
+                "title": r["title"],
+                "body": r["body"],
+                "buttons": json.loads(r["buttons_json"] or "[]"),
+            }
         )
-        return ConversationHandler.END
+    return result
 
-    await query.edit_message_text(
-        f"{len(numbers)} number(s) par SMS bheja ja raha hai..."
+
+def get_page(slug: str) -> dict | None:
+    conn = get_conn()
+    r = conn.execute("SELECT slug, title, body, buttons_json FROM pages WHERE slug = ?", (slug,)).fetchone()
+    conn.close()
+    if not r:
+        return None
+    return {
+        "slug": r["slug"],
+        "title": r["title"],
+        "body": r["body"],
+        "buttons": json.loads(r["buttons_json"] or "[]"),
+    }
+
+
+def upsert_page(slug: str, title: str, body: str, buttons: list[dict]):
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO pages (slug, title, body, buttons_json)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(slug) DO UPDATE SET
+            title = excluded.title,
+            body = excluded.body,
+            buttons_json = excluded.buttons_json
+        """,
+        (slug, title, body, json.dumps(buttons)),
     )
+    conn.commit()
+    conn.close()
 
-    sent_count = 0
-    errors = []
 
-    for num in numbers:
+def delete_page(slug: str) -> bool:
+    if slug == "home":
+        return False
+    conn = get_conn()
+    cur = conn.execute("DELETE FROM pages WHERE slug = ?", (slug,))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
+
+
+def activate_subscription(user_id: int, plan_key: str) -> str:
+    plan = SUBSCRIPTION_PLANS[plan_key]
+    if plan["days"] is None:
+        expires_str = "Lifetime"
+    else:
+        exp_dt = datetime.now(timezone.utc) + timedelta(days=plan["days"])
+        expires_str = exp_dt.strftime("%Y-%m-%d %H:%M UTC")
+
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO subscriptions (user_id, plan_key, plan_name, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            plan_key = excluded.plan_key,
+            plan_name = excluded.plan_name,
+            expires_at = excluded.expires_at
+        """,
+        (user_id, plan_key, plan["name"], expires_str),
+    )
+    conn.commit()
+    conn.close()
+    return expires_str
+
+
+def get_active_subscription(user_id: int) -> dict | None:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT plan_key, plan_name, expires_at FROM subscriptions WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    if row["expires_at"] != "Lifetime":
         try:
-            send_sms_via_twilio(num, msg_text)
-            sent_count += 1
-        except Exception as exc:
-            errors.append(f"{num}: {exc}")
-        time.sleep(1.0)
-
-    context.user_data.clear()
-
-    result = f"Complete: {sent_count}/{len(numbers)} SMS bheje gaye."
-    if errors:
-        shown_errors = errors[:10]
-        result += "\nErrors:\n" + "\n".join(shown_errors)
-        if len(errors) > 10:
-            result += f"\n... (+{len(errors) - 10} aur errors)"
-
-    await query.message.reply_text(result, reply_markup=main_menu_keyboard())
-    return ConversationHandler.END
+            exp_dt = datetime.strptime(row["expires_at"], "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > exp_dt:
+                return None
+        except Exception:
+            pass
+    return dict(row)
 
 
-async def flow_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    context.user_data.clear()
-    await query.edit_message_text(
-        "Process cancel kar diya gaya.",
-        reply_markup=main_menu_keyboard(),
-    )
-    return ConversationHandler.END
-
-
-def run_telegram_bot():
-    if not BOT_TOKEN or "YAHAN_" in BOT_TOKEN:
-        raise ValueError("Kripya apna valid BOT_TOKEN set karein.")
-
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-
-    conv_handler = ConversationHandler(
-        entry_points=[
-            CallbackQueryHandler(start_single_sms, pattern="^mode_single$"),
-            CallbackQueryHandler(start_bulk_sms, pattern="^mode_bulk$"),
-        ],
-        states={
-            ASK_NUMBERS: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_numbers_text),
-                MessageHandler(filters.Document.ALL, receive_numbers_file),
-                CallbackQueryHandler(flow_cancel, pattern="^flow_cancel$"),
-            ],
-            ASK_MESSAGE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_message),
-                CallbackQueryHandler(flow_cancel, pattern="^flow_cancel$"),
-            ],
-            CONFIRM_SEND: [
-                CallbackQueryHandler(confirm_send, pattern="^flow_confirm$"),
-                CallbackQueryHandler(flow_cancel, pattern="^flow_cancel$"),
-            ],
-        },
-        fallbacks=[
-            CommandHandler("start", start),
-            CallbackQueryHandler(flow_cancel, pattern="^flow_cancel$"),
-        ],
-    )
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(conv_handler)
-    app.add_handler(CallbackQueryHandler(info_help, pattern="^info_help$"))
-
-    print("Telegram bot background thread mein start ho raha hai...")
-    app.run_polling(stop_signals=None)
-
-
-def keep_alive_loop():
-    if not APP_URL:
-        print("Keep-alive skipped: APP_URL set nahi hai.")
-        return
-
-    health_url = f"{APP_URL}/health"
-    print(f"Keep-alive active: har {PING_INTERVAL_SECONDS}s mein {health_url} ping hoga.")
-
-    while True:
-        time.sleep(PING_INTERVAL_SECONDS)
-        try:
-            resp = requests.get(health_url, timeout=15)
-            print(f"Keep-alive ping status: {resp.status_code}")
-        except Exception as exc:
-            print(f"Keep-alive ping failed: {exc}")
-
-
-def start_background_services():
-    threading.Thread(target=run_telegram_bot, daemon=True).start()
-    threading.Thread(target=keep_alive_loop, daemon=True).start()
-
-
-start_background_services()
-
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "5000"))
-    web_app.run(host="0.0.0.0", port=port)
+# ================= HELPERS
